@@ -1,0 +1,123 @@
+# Test the deployed web API on the GPU server, without logging in to it: the runner
+# connects over SSH, the way the deploy does, sends a sample PDF to the API there and
+# waits for the result. Run it by hand from the Actions tab.
+#
+# Uses the same repository secrets as deploy-api.yml: SSH_PRIVATE_KEY, SSH_HOST,
+# SSH_USER, and optionally APP_PORT (default 17888).
+#
+# The log shows each upload's time and status, the summary table its section, question
+# and dataset counts, and the "results" artifact holds the full answers.
+name: Test API on server
+
+on:
+  workflow_dispatch:
+    inputs:
+      pdf:
+        description: Sample PDF to send (data/input/pdfs)
+        type: choice
+        default: sample1.pdf
+        options: [sample1.pdf, sample2.pdf, sample3.pdf, sample4.pdf, sample5.pdf,
+                  sample6.pdf, sample7.pdf, sample8.pdf, sample9.pdf, sample10.pdf,
+                  sample11.pdf, sample12.pdf, sample13.pdf, sample14.pdf]
+      uploads:
+        description: How many copies to send at once, 1 to 10 (more than 1 is a stress test)
+        type: number
+        default: 1
+
+# Tests wait for each other rather than overlap.
+concurrency:
+  group: api-test
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H ${{ secrets.SSH_HOST }} >> ~/.ssh/known_hosts
+
+      - name: Send the PDF and wait for the results
+        env:
+          PDF: data/input/pdfs/${{ inputs.pdf }}
+          UPLOADS: ${{ inputs.uploads }}
+          APP_PORT: ${{ secrets.APP_PORT }}
+          TARGET: ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          PORT="${APP_PORT:-17888}"
+          if ! [[ "$UPLOADS" =~ ^[0-9]+$ ]] || (( UPLOADS < 1 || UPLOADS > 10 )); then
+            echo "uploads must be a number from 1 to 10"; exit 1
+          fi
+
+          # One SSH connection, reused by every call below.
+          on_server() {
+            ssh -i ~/.ssh/id_ed25519 -o ControlMaster=auto -o ControlPath=~/.ssh/cm-%C \
+                -o ControlPersist=20m "$TARGET" "$@"
+          }
+
+          mkdir -p results
+          ids=(); started=()
+          for n in $(seq 1 "$UPLOADS"); do
+            body="$(on_server "curl -s -F 'file=@-;filename=upload.pdf;type=application/pdf' localhost:$PORT/jobs" < "$PDF")"
+            id="$(jq -r '.id // empty' <<< "$body")"
+            if [ -z "$id" ]; then echo "Upload $n was refused: $body"; exit 1; fi
+            echo "Upload $n: job $id"
+            ids+=("$id"); started+=("$(date +%s)")
+          done
+
+          {
+            echo "### ${{ inputs.pdf }}, $UPLOADS upload(s)"
+            echo
+            echo "| Upload | Status | Seconds | Sections | Questions | Datasets |"
+            echo "|---|---|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          failed=0
+          pending=("${!ids[@]}")
+          while (( ${#pending[@]} > 0 )); do
+            sleep 5
+            still=()
+            for k in "${pending[@]}"; do
+              n=$((k + 1)); out="results/upload-$n.json"
+              on_server "curl -s localhost:$PORT/jobs/${ids[$k]}" > "$out"
+              status="$(jq -r '.status' "$out")"
+              case "$status" in
+                done|failed)
+                  seconds=$(( $(date +%s) - started[k] ))
+                  echo "Upload $n: $status after $seconds s"
+                  if [ "$status" = failed ]; then
+                    failed=1
+                    echo "  error: $(jq -r '.error' "$out")"
+                    echo "| $n | failed | $seconds | | | |" >> "$GITHUB_STEP_SUMMARY"
+                  else
+                    jq -r --arg n "$n" --arg s "$seconds" '.result as $r |
+                      "| \($n) | done | \($s) | \($r.narrative.template.section | length)"
+                      + " | \([$r.narrative.template.section[].question[]] | length)"
+                      + " | \($r.dmp.dataset // [] | length) |"' "$out" >> "$GITHUB_STEP_SUMMARY"
+                  fi
+                  ;;
+                queued|running) still+=("$k") ;;
+                *) echo "Upload $n: unexpected answer: $(cat "$out")"; failed=1 ;;
+              esac
+            done
+            pending=("${still[@]+"${still[@]}"}")
+          done
+          exit "$failed"
+
+      - name: Keep the answers
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results
+          path: results/
+          if-no-files-found: ignore
