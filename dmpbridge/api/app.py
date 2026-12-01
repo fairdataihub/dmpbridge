@@ -31,11 +31,12 @@ from fastapi.responses import JSONResponse
 
 from ..core import config
 from ..models.ollama import OllamaModel
-from ..utils import setup_logging
+from ..utils import get_logger, setup_logging
 from .jobs import JobQueue, QueueFull
 from .pipeline import make_runner
 
 setup_logging()
+logger = get_logger(__name__)
 
 HOST = config.HOST
 NARRATIVE_MODEL = os.getenv("DMPBRIDGE_NARRATIVE_MODEL", "gemma4:e4b")
@@ -105,7 +106,9 @@ def up():
     try:
         tags = requests.get(f"{HOST}/api/tags", timeout=5).json()
     except (requests.exceptions.RequestException, ValueError):
-        return JSONResponse({"status": "Ollama isn't reachable", "ollama": HOST}, status_code=503)
+        # The Ollama address stays out of the answer: it is internal. The server log has it.
+        logger.warning("[api] health check: Ollama isn't reachable at %s", HOST)
+        return JSONResponse({"status": "Ollama isn't reachable"}, status_code=503)
 
     pulled = {m.get("name") for m in tags.get("models", [])}
     missing = [m for m in {NARRATIVE_MODEL, RDA_MODEL}

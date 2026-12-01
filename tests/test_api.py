@@ -5,6 +5,7 @@ the extraction and the model calls are faked.
 """
 import json
 import random
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -27,6 +28,8 @@ MERGED = {"dmp": {"title": "T"}, "narrative": {"template": {"title": "T"}}}
 
 
 def client_with(run, monkeypatch, **queue_args):
+    # Each test keeps its uploads in a folder of its own: starting a queue empties it.
+    queue_args.setdefault("upload_root", Path(tempfile.mkdtemp()) / "uploads")
     monkeypatch.setattr(api, "jobs", JobQueue(run=run, **queue_args))
     return TestClient(api.app)
 
@@ -278,3 +281,29 @@ def test_model_calls_use_the_api_timeout(monkeypatch):
     monkeypatch.setattr(requests, "post", lambda *a, **k: seen.update(k) or Response())
     OllamaModel("gemma4:e4b", "http://ollama").complete("s", "p", schema={})
     assert seen["timeout"] == api.TIMEOUT_SECONDS == 180
+
+
+def test_start_deletes_uploads_left_by_a_stopped_server(monkeypatch, tmp_path):
+    left = tmp_path / "uploads" / "old-job"
+    left.mkdir(parents=True)
+    (left / "upload.pdf").write_bytes(PDF)
+    with client_with(lambda *_: MERGED, monkeypatch, upload_root=tmp_path / "uploads"):
+        assert not left.exists()
+
+
+def test_position_of_a_job_that_just_finished_is_zero(monkeypatch):
+    queue = JobQueue(run=lambda *_: MERGED, upload_root=Path(tempfile.mkdtemp()))
+    job = queue.submit(PDF)
+    job.status = "done"            # the worker finished it while the status was being read
+    assert queue.position(job) == 0
+
+
+def test_health_check_keeps_the_ollama_address_private(monkeypatch):
+    def unreachable(*args, **kwargs):
+        raise requests.exceptions.ConnectionError("refused")
+
+    monkeypatch.setattr(api.requests, "get", unreachable)
+    with client_with(lambda *_: MERGED, monkeypatch) as client:
+        res = client.get("/up")
+    assert res.status_code == 503
+    assert api.HOST not in res.text

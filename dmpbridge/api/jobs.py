@@ -5,8 +5,8 @@ upload returns a job id at once and the browser asks for the job's status every 
 seconds. One worker runs the jobs in order: the model server has one GPU, so two runs
 at once would only slow each other down.
 
-Jobs live in memory. Each upload is saved in its own temporary folder, which is
-deleted when the job finishes; a finished job is forgotten ``ttl`` seconds later.
+Jobs live in memory. Each upload is saved in its own folder under ``upload_root``, which
+is deleted when the job finishes; a finished job is forgotten ``ttl`` seconds later.
 Restarting the server forgets every job, and asking for a forgotten id gives ``None``.
 """
 import queue
@@ -58,12 +58,19 @@ class JobQueue:
     run: Runner
     ttl: float = 3600.0
     max_waiting: int = 20
+    upload_root: Path = Path(tempfile.gettempdir()) / "dmpbridge-uploads"
     _jobs: dict = field(default_factory=dict)
     _waiting: queue.Queue = field(default_factory=queue.Queue)
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def start(self) -> None:
-        """Start the worker thread. It stops with the process."""
+        """Start the worker thread. It stops with the process.
+
+        Uploads left behind by a server that stopped mid-job are deleted first: those
+        jobs are gone, and the files are other people's plans.
+        """
+        shutil.rmtree(self.upload_root, ignore_errors=True)
+        self.upload_root.mkdir(parents=True, exist_ok=True)
         threading.Thread(target=self._work, name="dmpbridge-jobs", daemon=True).start()
 
     def submit(self, pdf: bytes) -> Job:
@@ -72,8 +79,12 @@ class JobQueue:
             self._forget_old()
             if self._waiting.qsize() >= self.max_waiting:
                 raise QueueFull()
-            job = Job(id=uuid.uuid4().hex, folder=Path(tempfile.mkdtemp(prefix="dmpbridge-")))
-            job.pdf_path.write_bytes(pdf)
+            job = Job(id=uuid.uuid4().hex, folder=Path(tempfile.mkdtemp(dir=self.upload_root)))
+            try:
+                job.pdf_path.write_bytes(pdf)
+            except OSError:
+                shutil.rmtree(job.folder, ignore_errors=True)
+                raise
             self._jobs[job.id] = job
             self._waiting.put(job.id)
         logger.info("[api] job %s queued", job.id)
@@ -86,12 +97,11 @@ class JobQueue:
 
     def position(self, job: Job) -> int:
         """How many jobs run before this one: 0 while it runs or once it is done."""
-        if job.status != "queued":
-            return 0
         with self._lock:
-            ahead = [j for j in self._jobs.values() if j.status in ("queued", "running")]
+            ahead = [j.id for j in self._jobs.values() if j.status in ("queued", "running")]
         # Dicts keep insertion order, so the jobs before this one were submitted first.
-        return [j.id for j in ahead].index(job.id)
+        # The worker may finish this job while the list is built: it then has none ahead.
+        return ahead.index(job.id) if job.status == "queued" and job.id in ahead else 0
 
     def waiting(self) -> int:
         return self._waiting.qsize()
