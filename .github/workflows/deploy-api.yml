@@ -2,7 +2,7 @@
 # its API: copy the code over SSH, then rebuild and restart it with Docker Compose.
 #
 # Repository secrets: SSH_PRIVATE_KEY, SSH_HOST, SSH_USER, and optionally APP_PORT
-# (default 17888). Ollama must already run on the server in the ollama-network.
+# (default 17888). The compose starts the API's own Ollama, and this pulls its model.
 name: Deploy API to GPU server
 
 # Only one deployment at a time; a newer one cancels the one in progress.
@@ -66,6 +66,19 @@ jobs:
           docker version
           docker compose version
           docker compose -f docker-compose-prod.yml up -d --build --remove-orphans
+          EOF
+
+      # The compose runs the API's own Ollama. The model is downloaded only the first
+      # time: the ollama-models volume keeps it.
+      - name: Pull the model
+        run: |
+          ssh -i ~/.ssh/id_ed25519 ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }} bash -s << 'EOF'
+          set -euo pipefail
+          for _ in $(seq 1 30); do
+            docker exec dmpbridge-ollama ollama list > /dev/null 2>&1 && break
+            sleep 2
+          done
+          docker exec dmpbridge-ollama ollama pull gemma4:e4b
           EOF
 
       # /up answers 200 once the API runs and Ollama has both models, 503 otherwise.
