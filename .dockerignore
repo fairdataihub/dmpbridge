@@ -1,0 +1,6 @@
+# Only pyproject.toml, README.md and dmpbridge/ go into the image.
+*
+!pyproject.toml
+!README.md
+!dmpbridge/
+**/__pycache__

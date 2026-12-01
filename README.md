@@ -347,6 +347,26 @@ takes over 3 minutes is run again (up to 3 tries). Nothing is written to `data/o
 and each upload is deleted when its job finishes. Models, Ollama URL and limits are set
 with environment variables, listed at the top of [`dmpbridge/api/app.py`](dmpbridge/api/app.py).
 
+**With Docker.** The image holds the API only; it calls the Ollama already running on
+the machine.
+
+```bash
+docker compose up -d --build                              # this computer
+docker compose -f docker-compose-prod.yml up -d --build   # the GPU server (joins ollama-network)
+```
+
+**Deploy.** A push to the `deploy` branch (or a manual run in the Actions tab) runs
+[`.github/workflows/deploy-api.yml`](.github/workflows/deploy-api.yml), the same way DMP
+Chef deploys: it copies the code to the GPU server over SSH, runs the second command
+above there, and checks `/up`. It needs the repository secrets `SSH_PRIVATE_KEY`,
+`SSH_HOST`, `SSH_USER` and, optionally, `APP_PORT` (default 17888).
+
+**Stress test.** Several uploads at once, with the wait each one gets:
+
+```bash
+python scripts/stress_test.py --users 5
+```
+
 ---
 
 ## Where the output goes

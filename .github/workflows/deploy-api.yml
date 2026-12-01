@@ -1,0 +1,113 @@
+# Deploy the web API (dmpbridge/api) to the GPU server, the same way DMP Chef deploys
+# its API: copy the code over SSH, then rebuild and restart it with Docker Compose.
+#
+# Repository secrets: SSH_PRIVATE_KEY, SSH_HOST, SSH_USER, and optionally APP_PORT
+# (default 17888). Ollama must already run on the server in the ollama-network.
+name: Deploy API to GPU server
+
+# Only one deployment at a time; a newer one cancels the one in progress.
+concurrency:
+  group: api-production
+  cancel-in-progress: true
+
+# Runs on a push to the deploy branch, or by hand from the Actions tab.
+on:
+  push:
+    branches: [deploy]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install rsync
+        run: sudo apt-get update && sudo apt-get install -y rsync
+
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H ${{ secrets.SSH_HOST }} >> ~/.ssh/known_hosts
+
+      # Research folders stay behind: the image only needs pyproject.toml, README.md
+      # and dmpbridge/ (see .dockerignore).
+      - name: Sync code to server
+        run: |
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          DEST="~/deploy/$REPO_NAME"
+          rsync -rz --delete \
+            --exclude ".git/" \
+            --exclude "data/" \
+            --exclude "notebooks/" \
+            --exclude "experiments/" \
+            --exclude "venv/" \
+            --exclude "logs/" \
+            --exclude "uploads/" \
+            --exclude "__pycache__/" \
+            -e "ssh -i ~/.ssh/id_ed25519" \
+            ./ ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}:"$DEST/"
+
+      - name: Compose up on server
+        run: |
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          DEST="~/deploy/$REPO_NAME"
+          PORT="${{ secrets.APP_PORT }}"
+          PORT="${PORT:-17888}"
+
+          ssh -i ~/.ssh/id_ed25519 ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }} << EOF
+          set -euo pipefail
+          cd $DEST
+          export APP_PORT=$PORT
+          docker version
+          docker compose version
+          docker compose -f docker-compose-prod.yml up -d --build --remove-orphans
+          EOF
+
+      # /up answers 200 once the API runs and Ollama has both models, 503 otherwise.
+      - name: Health check
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          PORT="${{ secrets.APP_PORT }}"
+          PORT="${PORT:-17888}"
+
+          ssh -i ~/.ssh/id_ed25519 \
+            -o StrictHostKeyChecking=yes \
+            "${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}" \
+            "REPO_NAME='$REPO_NAME' PORT='$PORT' bash -s" <<'HEALTH_EOF'
+          set -euo pipefail
+          cd "$HOME/deploy/$REPO_NAME"
+
+          echo "Waiting for the container to start..."
+          for _ in $(seq 1 15); do
+            if docker compose -f docker-compose-prod.yml ps | grep -q "Up"; then
+              echo "Container is running"
+              break
+            fi
+            sleep 2
+          done
+
+          for attempt in $(seq 1 10); do
+            echo "Health check $attempt/10 on port $PORT..."
+            response="$(curl -s -w $'\n%{http_code}' "http://localhost:$PORT/up" 2>/dev/null || true)"
+            http_code="$(echo "$response" | tail -n1)"
+            body="$(echo "$response" | head -n-1)"
+
+            if [ "$http_code" = "200" ]; then
+              echo "✅ The API is up: $body"
+              exit 0
+            fi
+            echo "Not ready yet (HTTP $http_code): $body"
+            sleep 15
+          done
+
+          echo "❌ The API did not become healthy"
+          docker compose -f docker-compose-prod.yml logs --tail 50
+          exit 1
+          HEALTH_EOF

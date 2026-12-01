@@ -1,0 +1,31 @@
+# The web API on the GPU server, set up the way DMP Chef runs there: the container joins
+# the existing ollama-network and calls the Ollama container by its name.
+#
+#   docker compose -f docker-compose-prod.yml up -d --build
+#
+# The models run in Ollama, not in this container. The container is still pinned to
+# GPU 0, the one this server keeps for it (GPU 1 runs the posters API).
+
+services:
+  api:
+    build: .
+    image: dmpbridge-api:latest
+    container_name: dmpbridge-api
+    environment:
+      DMPBRIDGE_HOST: ${DMPBRIDGE_HOST:-http://ollama:11434}
+      DMPBRIDGE_NARRATIVE_MODEL: ${DMPBRIDGE_NARRATIVE_MODEL:-gemma4:e4b}
+      DMPBRIDGE_RDA_MODEL: ${DMPBRIDGE_RDA_MODEL:-gemma4:e4b}
+      DMPBRIDGE_CORS_ORIGINS: ${DMPBRIDGE_CORS_ORIGINS:-http://localhost:3000}
+      DMPBRIDGE_FALLBACK: none
+    gpus:
+      - device_ids: ["0"]
+    ports:
+      - "${APP_PORT:-17888}:8000"
+    restart: ${RESTART_POLICY:-unless-stopped}
+    networks:
+      - ollama-network
+
+networks:
+  ollama-network:
+    external: true
+    name: ollama-network

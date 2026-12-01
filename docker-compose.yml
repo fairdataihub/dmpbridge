@@ -1,0 +1,24 @@
+# The web API on this computer, using the Ollama already running here.
+#
+#   docker compose up -d --build
+#   curl localhost:8000/up
+#
+# On the GPU server, use docker-compose-prod.yml instead.
+
+services:
+  api:
+    build: .
+    image: dmpbridge-api:latest
+    container_name: dmpbridge-api
+    environment:
+      DMPBRIDGE_HOST: ${DMPBRIDGE_HOST:-http://host.docker.internal:11434}
+      DMPBRIDGE_NARRATIVE_MODEL: ${DMPBRIDGE_NARRATIVE_MODEL:-gemma4:e4b}
+      DMPBRIDGE_RDA_MODEL: ${DMPBRIDGE_RDA_MODEL:-gemma4:e4b}
+      DMPBRIDGE_CORS_ORIGINS: ${DMPBRIDGE_CORS_ORIGINS:-http://localhost:3000}
+      # LightOnOCR, the fallback for scanned PDFs, needs extra packages and a CUDA GPU.
+      DMPBRIDGE_FALLBACK: none
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # lets Linux reach Ollama on the host too
+    restart: unless-stopped
