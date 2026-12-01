@@ -1,18 +1,31 @@
-# The web API on the GPU server, set up the way DMP Chef runs there: the container joins
-# the existing ollama-network and calls the Ollama container by its name.
+# The web API on the GPU server, with its own Ollama. Both containers join the existing
+# ollama-network, and the API calls Ollama by its container name.
 #
 #   docker compose -f docker-compose-prod.yml up -d --build
+#   docker exec dmpbridge-ollama ollama pull gemma4:e4b     # once; the deploy workflow does it
 #
-# The models run in Ollama, not in this container. The container is still pinned to
-# GPU 0, the one this server keeps for it (GPU 1 runs the posters API).
+# There is no shared Ollama on the server for now, so this one is the API's own. The
+# models are kept in the ollama-models volume, so a new deploy doesn't download them again.
+# Both containers are pinned to GPU 0 (GPU 1 runs the posters API).
 
 services:
+  ollama:
+    image: ollama/ollama:0.40.16
+    container_name: dmpbridge-ollama
+    volumes:
+      - ollama-models:/root/.ollama
+    gpus:
+      - device_ids: ["0"]
+    restart: ${RESTART_POLICY:-unless-stopped}
+    networks:
+      - ollama-network
+
   api:
     build: .
     image: dmpbridge-api:latest
     container_name: dmpbridge-api
     environment:
-      DMPBRIDGE_HOST: ${DMPBRIDGE_HOST:-http://ollama:11434}
+      DMPBRIDGE_HOST: ${DMPBRIDGE_HOST:-http://dmpbridge-ollama:11434}
       DMPBRIDGE_NARRATIVE_MODEL: ${DMPBRIDGE_NARRATIVE_MODEL:-gemma4:e4b}
       DMPBRIDGE_RDA_MODEL: ${DMPBRIDGE_RDA_MODEL:-gemma4:e4b}
       DMPBRIDGE_CORS_ORIGINS: ${DMPBRIDGE_CORS_ORIGINS:-http://localhost:3000}
@@ -21,9 +34,14 @@ services:
       - device_ids: ["0"]
     ports:
       - "${APP_PORT:-17888}:8000"
+    depends_on:
+      - ollama
     restart: ${RESTART_POLICY:-unless-stopped}
     networks:
       - ollama-network
+
+volumes:
+  ollama-models:
 
 networks:
   ollama-network:
